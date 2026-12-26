@@ -63,18 +63,27 @@ async def async_setup_entry(
         # qualities exposed by the vendor EseeCloud app.  Each has its own
         # bridge so HD and SD can be opened simultaneously by different
         # dashboards without interference.
-        for st, label, suffix in (
-            (0, "Live HD", "live_hd"),
-            (1, "Live SD", "live_sd"),
-        ):
-            entities.append(
-                EseeCloudLiveCamera(
-                    device, entry,
-                    stream_type=st,
-                    quality_label=label,
-                    unique_suffix=suffix,
+        # NVRs carry several cameras: one HD + SD pair per channel.
+        channels = max(1, min(device.channel_count, 16))
+        for channel in range(channels):
+            for st, label, suffix in (
+                (0, "Live HD", "live_hd"),
+                (1, "Live SD", "live_sd"),
+            ):
+                entities.append(
+                    EseeCloudLiveCamera(
+                        device, entry,
+                        channel=channel,
+                        stream_type=st,
+                        quality_label=(
+                            f"Camera {channel + 1} {label}" if channels > 1 else label
+                        ),
+                        # Channel 0 keeps its original unique id.
+                        unique_suffix=(
+                            f"ch{channel}_{suffix}" if channel else suffix
+                        ),
+                    )
                 )
-            )
         # Camera showing the first keyframe of the most recent
         # motion-triggered recording from the SD card, with an attribute
         # pointing to the downloaded MP4 for playback.
@@ -350,6 +359,7 @@ class EseeCloudLiveCamera(Camera):
 
     def __init__(
         self, device, entry: ConfigEntry, *,
+        channel: int = 0,
         stream_type: int = 0,
         quality_label: str = "Live",
         unique_suffix: str = "live",
@@ -360,6 +370,7 @@ class EseeCloudLiveCamera(Camera):
         self._serial_id = device.serial_id
         self._device_password = device.device_password
         self._device_name = entry.data.get(CONF_DEVICE_NAME, self._eseeid)
+        self._channel = channel
         self._stream_type = stream_type
         self._attr_name = quality_label
         self._attr_unique_id = f"{self._eseeid}_{unique_suffix}"
@@ -414,7 +425,7 @@ class EseeCloudLiveCamera(Camera):
                 serial_id=self._serial_id,
                 device_password=self._device_password,
             ) as stream:
-                stream.open(channel=0, stream_type=self._stream_type)
+                stream.open(channel=self._channel, stream_type=self._stream_type)
                 got_key = False
                 for frame in stream.frames(max_frames=20, idle_timeout=8.0):
                     if frame.codec not in ("H264", "H265"):
@@ -466,6 +477,7 @@ class EseeCloudLiveCamera(Camera):
                 eseeid=self._eseeid,
                 serial_id=self._serial_id,
                 device_password=self._device_password,
+                channel=self._channel,
                 stream_type=self._stream_type,
             )
             ok = await self.hass.async_add_executor_job(self._bridge.start)
@@ -514,15 +526,17 @@ class _LiveTsBridge:
 
     def __init__(self, hass: HomeAssistant, *, eseeid: str,
                  serial_id: str, device_password: str,
-                 stream_type: int = 0) -> None:
+                 channel: int = 0, stream_type: int = 0) -> None:
         self.hass = hass
         self.eseeid = eseeid
         self.serial_id = serial_id
         self.device_password = device_password
+        self.channel = channel
         self.stream_type = stream_type
+        self._input_format = "hevc"
         # Human-readable tag used in log lines so HD vs SD bridges can be
         # told apart at a glance.
-        self._quality_tag = "HD" if stream_type == 0 else "SD"
+        self._quality_tag = f"ch{channel} " + ("HD" if stream_type == 0 else "SD")
         self._stop = threading.Event()
         self._ready = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -630,6 +644,9 @@ class _LiveTsBridge:
                     if not got_key.is_set():
                         if frame.frame_type != 1:
                             continue
+                        self._input_format = (
+                            "h264" if frame.codec == "H264" else "hevc"
+                        )
                         with prebuf_lock:
                             prebuf.extend(frame.data)
                         got_key.set()
@@ -660,7 +677,7 @@ class _LiveTsBridge:
                 eseeid=self.eseeid, serial_id=self.serial_id,
                 device_password=self.device_password,
             )
-            stream.open(channel=0, stream_type=self.stream_type)
+            stream.open(channel=self.channel, stream_type=self.stream_type)
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("live bridge [%s] open failed: %s",
                              self._quality_tag, err)
@@ -694,7 +711,7 @@ class _LiveTsBridge:
                 "-flags", "low_delay",
                 "-use_wallclock_as_timestamps", "1",
                 "-r", "14",
-                "-f", "hevc", "-i", "pipe:0",
+                "-f", self._input_format, "-i", "pipe:0",
                 "-c:v", "copy", "-an",
                 "-flush_packets", "1",
                 "-f", "mpegts",
