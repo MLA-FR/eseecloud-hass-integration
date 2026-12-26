@@ -109,8 +109,8 @@ class Kp2pClient:
     def _send_raw(self, payload: bytes) -> None:
         if self._ws is None:
             raise Kp2pError("not connected")
-        self._ws.send(ARQ_PREFIX + struct.pack("<I", len(payload)))
-        self._ws.send(payload)
+        self._ws.send_binary(ARQ_PREFIX + struct.pack("<I", len(payload)))
+        self._ws.send_binary(payload)
 
     def _iot_send(self, command: int, payload: bytes = b"") -> None:
         header = bytearray(32)
@@ -128,7 +128,8 @@ class Kp2pClient:
         header = struct.pack(
             "<IIIIII", API_MAGIC, 1, counter, command, 0, len(payload)
         )
-        self._replies[command] = queue.Queue(maxsize=1)
+        # Answers carry the request's number + 1 (10 -> 11, 30 -> 31, ...).
+        self._replies[command + 1] = queue.Queue(maxsize=1)
         self._iot_send(IOT_DATA, header + payload)
         return counter
 
@@ -276,7 +277,7 @@ class Kp2pClient:
         self._stop.clear()
         self._rx_thread = threading.Thread(target=self._rx_loop, daemon=True)
         self._rx_thread.start()
-        self._ws.send(ARQ_OPEN + struct.pack("<I", self._session_id))
+        self._ws.send_binary(ARQ_OPEN + struct.pack("<I", self._session_id))
         if not self._handshake.wait(self.timeout):
             raise Kp2pError("no handshake answer from NVR")
         self._iot_send(IOT_OPEN_REQ, struct.pack("<I", self._session_id) + bytes(4))
@@ -298,7 +299,7 @@ class Kp2pClient:
             f"ws://{self.host}:{self.port}", timeout=self.timeout
         )
         try:
-            self._ws.send(ARQ_OPEN + struct.pack("<I", self._session_id))
+            self._ws.send_binary(ARQ_OPEN + struct.pack("<I", self._session_id))
             if self._recv()[:16] != ARQ_OPEN_RES:
                 raise Kp2pError("unexpected handshake answer")
             self._iot_send(IOT_OPEN_REQ, struct.pack("<I", self._session_id) + bytes(4))
