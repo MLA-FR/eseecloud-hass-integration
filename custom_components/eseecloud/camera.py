@@ -40,6 +40,7 @@ from .const import (
 )
 from .coordinator import EseeAlarmCoordinator
 from ._vendor_lib.cloud_p2p import CloudLiveStream
+from .lan import LanBridge, LanLink
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -65,6 +66,11 @@ async def async_setup_entry(
         # dashboards without interference.
         # NVRs carry several cameras: one HD + SD pair per channel.
         channels = max(1, min(device.channel_count, 16))
+        # Recorders are read over the LAN: the cloud relay does not serve them.
+        link: LanLink | None = LanLink(device)
+        found = await hass.async_add_executor_job(link.locate)
+        if not found and channels == 1:
+            link = None
         for channel in range(channels):
             for st, label, suffix in (
                 (0, "Live HD", "live_hd"),
@@ -74,6 +80,7 @@ async def async_setup_entry(
                     EseeCloudLiveCamera(
                         device, entry,
                         channel=channel,
+                        link=link,
                         stream_type=st,
                         quality_label=(
                             f"Camera {channel + 1} {label}" if channels > 1 else label
@@ -87,7 +94,8 @@ async def async_setup_entry(
         # Camera showing the first keyframe of the most recent
         # motion-triggered recording from the SD card, with an attribute
         # pointing to the downloaded MP4 for playback.
-        entities.append(EseeCloudLastClipCamera(coordinator, device, entry))
+        if channels == 1:
+            entities.append(EseeCloudLastClipCamera(coordinator, device, entry))
     async_add_entities(entities)
 
 
@@ -360,6 +368,7 @@ class EseeCloudLiveCamera(Camera):
     def __init__(
         self, device, entry: ConfigEntry, *,
         channel: int = 0,
+        link: LanLink | None = None,
         stream_type: int = 0,
         quality_label: str = "Live",
         unique_suffix: str = "live",
@@ -372,6 +381,8 @@ class EseeCloudLiveCamera(Camera):
         self._device_name = entry.data.get(CONF_DEVICE_NAME, self._eseeid)
         self._channel = channel
         self._stream_type = stream_type
+        self._link = link
+        self._lan_bridge = LanBridge(link, channel, stream_type) if link else None
         self._attr_name = quality_label
         self._attr_unique_id = f"{self._eseeid}_{unique_suffix}"
 
@@ -417,6 +428,11 @@ class EseeCloudLiveCamera(Camera):
     def _fetch_snapshot(self) -> bytes | None:
         """Blocking: open a short-lived P2P stream, grab the first I-frame
         and transcode to JPEG via ffmpeg."""
+        if self._link is not None:
+            frame = self._link.keyframe(self._channel, self._stream_type)
+            if frame is None:
+                return None
+            return _decode_first_frame_to_jpeg(frame.data, codec=frame.codec)
         bitstream = bytearray()
         codec = "H264"
         try:
@@ -450,6 +466,10 @@ class EseeCloudLiveCamera(Camera):
 
         return _decode_first_frame_to_jpeg(bytes(bitstream), codec=codec)
 
+    async def async_will_remove_from_hass(self) -> None:
+        if self._lan_bridge is not None:
+            await self.hass.async_add_executor_job(self._lan_bridge.stop)
+
     # --------------------- live stream ---------------------
     async def stream_source(self) -> str | None:
         """Return the URL of a locally-listening MPEG-TS server that bridges
@@ -464,6 +484,8 @@ class EseeCloudLiveCamera(Camera):
         The bridge is rebuilt only when the underlying pipeline has
         actually died (P2P stream failure, ffmpeg crash, etc.).
         """
+        if self._lan_bridge is not None:
+            return await self.hass.async_add_executor_job(self._lan_bridge.url)
         quality = "HD" if self._stream_type == 0 else "SD"
         async with self._bridge_lock:
             if self._bridge is not None and self._bridge.listener_is_up():
