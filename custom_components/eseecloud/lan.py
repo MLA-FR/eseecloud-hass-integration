@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import queue
 import socket
 import struct
 import subprocess
@@ -84,102 +85,74 @@ class LanLink:
         self.host: str | None = None
         self._pairs = _credentials(device)
         self._lock = threading.Lock()
-        self._snapshots = threading.Semaphore(2)
-        self._retry_at = 0.0
+        self._scan_at = 0.0
+        self._login_at = 0.0
 
     def locate(self) -> str | None:
         with self._lock:
             return self._locate()
 
     def _locate(self) -> str | None:
-        if self.host is None:
+        if self.host is None and time.monotonic() >= self._scan_at:
+            self._scan_at = time.monotonic() + 30
             self.host = find_host(self.eseeid)
             _LOGGER.info("recorder %s on LAN: %s", self.eseeid, self.host)
         return self.host
 
     def connect(self, channel: int, stream: int) -> Kp2pClient:
         with self._lock:
-            if time.monotonic() < self._retry_at:
-                raise Kp2pError("recorder unavailable, waiting before a new attempt")
+            if time.monotonic() < self._login_at:
+                raise Kp2pError("login refused earlier, waiting before a new attempt")
             if not self._locate():
-                self._retry_at = time.monotonic() + 60
                 raise Kp2pError("recorder not found on the local network")
             for user, password in self._pairs:
                 client = Kp2pClient(self.host, PORT, user, password, channel, stream)
                 try:
                     client.connect()
                 except Kp2pAuthError as err:
+                    # -1 means the recorder hung up (too many sessions), which
+                    # says nothing about the password.
+                    refused = client._auth_result != -1
                     client.close()
-                    _LOGGER.debug("login as %s: %s", user, err)
+                    if not refused:
+                        raise Kp2pError("recorder closed the connection") from err
                     continue
-                except Exception:
+                except Exception as err:
                     client.close()
-                    self.host = None
+                    if isinstance(err, OSError):
+                        self.host = None
                     raise
                 self._pairs = [(user, password)]
                 return client
             # Do not hammer the recorder with refused logins.
-            self._retry_at = time.monotonic() + 600
+            self._login_at = time.monotonic() + 600
             raise Kp2pAuthError("recorder refused the login stored in EseeCloud")
 
-    def keyframe(self, channel: int, stream: int):
-        """Return one key frame, for a still picture."""
-        with self._snapshots:
-            client = self.connect(channel, stream)
-            try:
-                for frame in client.iter_frames(max_wait=8.0):
-                    if frame.is_keyframe:
-                        return frame
-            finally:
-                client.close()
-        return None
 
+class _Viewer:
+    """One consumer: its own ffmpeg, fed from the shared session."""
 
-class LanBridge:
-    """Serve one camera as MPEG-TS on loopback, only while someone watches."""
+    def __init__(self, conn: socket.socket) -> None:
+        self.conn = conn
+        self.fed = False
+        self.dead = False
+        self.queue: queue.Queue = queue.Queue(maxsize=600)
+        threading.Thread(target=self._run, daemon=True).start()
 
-    def __init__(self, link: LanLink, channel: int, stream: int) -> None:
-        self._link = link
-        self._channel = channel
-        self._stream = stream
-        self._lock = threading.Lock()
-        self._sock: socket.socket | None = None
-
-    def url(self) -> str:
-        with self._lock:
-            if self._sock is None:
-                self._sock = socket.create_server(("127.0.0.1", 0))
-                threading.Thread(
-                    target=self._accept, args=(self._sock,), daemon=True
-                ).start()
-            return f"tcp://127.0.0.1:{self._sock.getsockname()[1]}"
-
-    def stop(self) -> None:
-        with self._lock:
-            if self._sock is not None:
-                try:
-                    self._sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-                self._sock.close()
-                self._sock = None
-
-    def _accept(self, sock: socket.socket) -> None:
-        while True:
-            try:
-                conn, _ = sock.accept()
-            except OSError:
-                return
-            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
-
-    def _serve(self, conn: socket.socket) -> None:
-        client = proc = None
+    def put(self, frame) -> None:
         try:
-            client = self._link.connect(self._channel, self._stream)
-            for frame in client.iter_frames():
+            self.queue.put_nowait(frame)
+        except queue.Full:
+            self.dead = True
+
+    def _run(self) -> None:
+        proc = None
+        try:
+            while not self.dead:
+                frame = self.queue.get(timeout=60)
+                if frame is None:
+                    break
                 if proc is None:
-                    if not frame.is_keyframe:
-                        continue
                     # ffmpeg writes straight to the viewer's socket: when the
                     # viewer leaves, ffmpeg exits and the write below fails.
                     proc = subprocess.Popen(
@@ -195,22 +168,135 @@ class LanBridge:
                             "-c:v", "copy", "-an",
                             "-flush_packets", "1", "-f", "mpegts", "pipe:1",
                         ],
-                        stdin=subprocess.PIPE, stdout=conn,
+                        stdin=subprocess.PIPE, stdout=self.conn,
                         stderr=subprocess.DEVNULL, bufsize=0,
                     )
-                    _LOGGER.info(
-                        "camera %d stream %d: %s %dx%d", self._channel + 1,
-                        self._stream, frame.codec, frame.width, frame.height,
-                    )
                 proc.stdin.write(frame.data)
-        except (BrokenPipeError, ConnectionResetError):
+        except (OSError, queue.Empty):
             pass
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("camera %d: LAN video failed: %s", self._channel + 1, err)
         finally:
-            if client is not None:
-                client.close()
+            self.dead = True
             if proc is not None:
                 proc.kill()
                 proc.wait()
-            conn.close()
+            self.conn.close()
+
+
+class LanBridge:
+    """One camera: a single recorder session shared by every viewer.
+
+    The session opens on demand and closes LINGER seconds after the last use,
+    so reloading a dashboard does not open new sessions on the recorder.
+    """
+
+    LINGER = 15.0
+
+    def __init__(self, link: LanLink, channel: int, stream: int) -> None:
+        self._link = link
+        self._channel = channel
+        self._stream = stream
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self._viewers: list[_Viewer] = []
+        self._gop: list = []
+        self._ready = threading.Event()
+        self._running = False
+        self._used_at = 0.0
+
+    def url(self) -> str:
+        with self._lock:
+            if self._sock is None:
+                self._sock = socket.create_server(("127.0.0.1", 0))
+                threading.Thread(
+                    target=self._accept, args=(self._sock,), daemon=True
+                ).start()
+            return f"tcp://127.0.0.1:{self._sock.getsockname()[1]}"
+
+    def keyframe(self, timeout: float = 8.0):
+        """Return the latest key frame, for a still picture."""
+        self._wake()
+        self._ready.wait(timeout)
+        with self._lock:
+            return self._gop[0] if self._gop else None
+
+    def stop(self) -> None:
+        with self._lock:
+            self._used_at = 0.0
+            for viewer in self._viewers:
+                viewer.dead = True
+            if self._sock is not None:
+                try:
+                    self._sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                self._sock.close()
+                self._sock = None
+
+    def _accept(self, sock: socket.socket) -> None:
+        while True:
+            try:
+                conn, _ = sock.accept()
+            except OSError:
+                return
+            self._wake(_Viewer(conn))
+
+    def _wake(self, viewer: _Viewer | None = None) -> None:
+        with self._lock:
+            self._used_at = time.monotonic()
+            if viewer is not None:
+                self._viewers.append(viewer)
+            if not self._running:
+                self._running = True
+                threading.Thread(target=self._pump, daemon=True).start()
+
+    def _wanted(self) -> bool:
+        """Call with the lock held."""
+        self._viewers = [v for v in self._viewers if not v.dead]
+        if self._viewers:
+            self._used_at = time.monotonic()
+        return time.monotonic() - self._used_at < self.LINGER
+
+    def _pump(self) -> None:
+        failures = 0
+        while True:
+            with self._lock:
+                if not self._wanted() or failures >= 8:
+                    if failures >= 8:
+                        for viewer in self._viewers:
+                            viewer.put(None)
+                        self._viewers = []
+                    self._running = False
+                    return
+            client = None
+            try:
+                client = self._link.connect(self._channel, self._stream)
+                for frame in client.iter_frames():
+                    failures = 0
+                    with self._lock:
+                        if not self._wanted():
+                            break
+                        if frame.is_keyframe:
+                            self._gop = [frame]
+                            self._ready.set()
+                        elif self._gop:
+                            self._gop.append(frame)
+                        if not self._gop:
+                            continue
+                        for viewer in self._viewers:
+                            if viewer.fed:
+                                viewer.put(frame)
+                            else:
+                                viewer.fed = True
+                                for past in self._gop:
+                                    viewer.put(past)
+            except Exception as err:  # noqa: BLE001
+                failures += 1
+                log = _LOGGER.warning if failures == 8 else _LOGGER.debug
+                log("camera %d: LAN video failed: %s", self._channel + 1, err)
+                time.sleep(2)
+            finally:
+                if client is not None:
+                    client.close()
+                with self._lock:
+                    self._gop = []
+                    self._ready.clear()
