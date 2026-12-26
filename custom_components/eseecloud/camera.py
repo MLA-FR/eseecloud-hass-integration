@@ -429,7 +429,7 @@ class EseeCloudLiveCamera(Camera):
         """Blocking: open a short-lived P2P stream, grab the first I-frame
         and transcode to JPEG via ffmpeg."""
         if self._link is not None:
-            frame = self._link.keyframe(self._channel, self._stream_type)
+            frame = self._lan_bridge.keyframe()
             if frame is None:
                 return None
             return _decode_first_frame_to_jpeg(frame.data, codec=frame.codec)
