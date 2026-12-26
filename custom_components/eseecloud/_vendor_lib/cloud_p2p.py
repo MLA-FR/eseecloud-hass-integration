@@ -278,17 +278,30 @@ def _resolve_media_address(sig_ip: str, sig_port: int, eseeid: str,
     ws.send_binary(_build_iot(
         0x2D, sess.sid, payload, errcode=-1, extra=trailer, tick=sess.tick,
     ))
-    reply = ws.recv()
-    if isinstance(reply, str):
-        reply = reply.encode()
-    r = _parse_iot(reply)
-    if not r:
-        ws.close()
-        raise RuntimeError(f"invalid signaling reply {reply[:48].hex()}")
-    cmd, flag, rsid, err, p, _ = r
-    if cmd != 0x10 or err != 0 or len(p) < 62:
-        ws.close()
-        raise RuntimeError(f"bad signaling reply cmd=0x{cmd:02x} err={err} len={len(p)}")
+    # Some devices (NVRs) get a bare acknowledgement (cmd=0x2e, empty payload)
+    # before the relay address (cmd=0x10), so keep reading until it arrives.
+    deadline = time.monotonic() + 12.0
+    seen: list[str] = []
+    p = b""
+    while True:
+        remaining = deadline - time.monotonic()
+        reply = _recv(ws, timeout=remaining) if remaining > 0 else None
+        if not reply:
+            ws.close()
+            raise RuntimeError(f"no media address from signaling, got {seen or 'nothing'}")
+        r = _parse_iot(reply)
+        if not r:
+            ws.close()
+            raise RuntimeError(f"invalid signaling reply {reply[:48].hex()}")
+        cmd, _flag, _rsid, err, p, _ = r
+        if cmd == 0x10 and err == 0 and len(p) >= 62:
+            break
+        seen.append(f"cmd=0x{cmd:02x} err={err} len={len(p)}")
+        if err != 0 or cmd == 0x10:
+            ws.close()
+            raise RuntimeError(f"bad signaling reply {seen}")
+        if cmd == IOT_PING:
+            ws.send_binary(_build_iot(IOT_PONG, sess.sid, p, tick=0))
     media_ip = socket.inet_ntoa(p[40:44][::-1])
     media_port = struct.unpack("<H", p[60:62])[0]
     return media_ip, media_port, ws
